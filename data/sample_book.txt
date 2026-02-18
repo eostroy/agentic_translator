@@ -1,0 +1,7 @@
+Chapter 1 Intro
+This is a sample sentence with a note [1].
+Another line with note [2].
+
+Chapter 2 Body
+Body text keeps one more note [3].
+More lines.
