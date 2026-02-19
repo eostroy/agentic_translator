@@ -1,0 +1,14 @@
+Chapter 1: The Beginning
+
+This is the first paragraph of our test book. It contains some [important] notes and references [1] that need to be preserved during translation.
+
+The second paragraph discusses methodology [2] and approaches [3] for handling complex texts. We need to ensure all markers are kept intact.
+
+Chapter 2: The Method
+
+Here we describe the process in detail. Key points include:
+- First item with [marker A]
+- Second item with [marker B]
+- Final item with [marker C]
+
+The conclusion summarizes everything [end].

@@ -111,6 +111,7 @@ class AgenticTranslatorService:
         model: Optional[str] = None,
         api_base: Optional[str] = None,
         api_key_env: Optional[str] = None,
+        api_key: Optional[str] = None,
         temperature: Optional[float] = None,
         enabled: Optional[bool] = None,
     ) -> Dict[str, Any]:
@@ -119,19 +120,23 @@ class AgenticTranslatorService:
         model = cfg["model"] if model is None else model
         api_base = cfg["api_base"] if api_base is None else api_base
         api_key_env = cfg["api_key_env"] if api_key_env is None else api_key_env
+        api_key_val = cfg.get("api_key", "") if api_key is None else api_key
         temperature = cfg["temperature"] if temperature is None else float(temperature)
         enabled_int = int(cfg["enabled"]) if enabled is None else (1 if enabled else 0)
         with get_conn(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE translator_configs
-                SET provider=?, model=?, api_base=?, api_key_env=?, temperature=?, enabled=?, updated_at=CURRENT_TIMESTAMP
+                SET provider=?, model=?, api_base=?, api_key_env=?, api_key=?,
+                    temperature=?, enabled=?, updated_at=CURRENT_TIMESTAMP
                 WHERE project_id=?
                 """,
-                (provider, model, api_base, api_key_env, temperature, enabled_int, project_id),
+                (provider, model, api_base, api_key_env, api_key_val, temperature, enabled_int, project_id),
             )
         out = self.get_translator_config(project_id)
-        self._log(project_id, "translator_config", out["id"], "set_translator_config", out)
+        # Mask key in audit log
+        log_out = {k: ("***" if k == "api_key" and v else v) for k, v in out.items()}
+        self._log(project_id, "translator_config", out["id"], "set_translator_config", log_out)
         return out
 
     # -----------------------------
@@ -256,29 +261,41 @@ class AgenticTranslatorService:
     # -----------------------------
     # Unit lifecycle
     # -----------------------------
-    def split_units(self, project_id: int, document_id: int, mode: str = "smart") -> int:
+    def split_units(self, project_id: int, document_id: int, mode: str = "llm_paragraph") -> int:
+        """Pipeline: rule-based cleaning → LLM paragraph building → one unit per paragraph."""
         with get_conn(self.db_path) as conn:
+            # Prefer confirmed version; fall back to latest unconfirmed
             v = conn.execute(
                 "SELECT * FROM document_clean_versions WHERE document_id=? AND confirmed=1 ORDER BY version DESC LIMIT 1", (document_id,)
             ).fetchone()
             if not v:
-                raise ValueError("confirm a clean version before splitting")
+                v = conn.execute(
+                    "SELECT * FROM document_clean_versions WHERE document_id=? ORDER BY version DESC LIMIT 1", (document_id,)
+                ).fetchone()
+            if not v:
+                raise ValueError("no document version found; import content first")
             text = str(v["cleaned_text"])
 
-        units = self._smart_split(text) if mode == "smart" else self._manual_fallback_split(text)
+        # Step 1: rule-based cleaning
+        text = self._clean_text_rules(text)
+        # Step 2: LLM paragraph building (falls back to rule-based if LLM unavailable)
+        paragraphs = self._llm_build_paragraphs(project_id, text)
+
         with get_conn(self.db_path) as conn:
             conn.execute("DELETE FROM units WHERE project_id=? AND status IN ('not_started','translated')", (project_id,))
             seq = self._next_unit_seq(project_id)
-            for title, body in units:
+            for i, para in enumerate(paragraphs):
+                first_line = para.split('\n')[0][:60].strip()
+                title = first_line or f"段落 {i + 1}"
                 conn.execute(
                     "INSERT INTO units(project_id, seq, title, source_text, status, context_version) VALUES(?,?,?,?,?,?)",
-                    (project_id, seq, title, body, "not_started", 0),
+                    (project_id, seq, title, para, "not_started", 0),
                 )
                 seq += 1
             conn.execute("UPDATE projects SET status='strategy_pending' WHERE id=?", (project_id,))
         self._update_dependency_graph(project_id)
-        self._log(project_id, "project", project_id, "split_units", {"count": len(units), "mode": mode})
-        return len(units)
+        self._log(project_id, "project", project_id, "split_units", {"count": len(paragraphs), "mode": "llm_paragraph"})
+        return len(paragraphs)
 
     def split_unit(self, project_id: int, unit_id: int, separator_regex: str = r"\n\s*\n") -> Dict[str, Any]:
         with get_conn(self.db_path) as conn:
@@ -765,7 +782,8 @@ class AgenticTranslatorService:
         if int(cfg.get("enabled", 0)) != 1:
             return self._mock_translate(source_text)
         provider = str(cfg.get("provider", "mock")).lower()
-        if provider == "openai":
+        # moonshot uses OpenAI-compatible API
+        if provider in ("openai", "moonshot"):
             translated = self._translate_openai(project_id, unit_id, source_text, cfg)
             if translated:
                 return translated
@@ -792,58 +810,74 @@ class AgenticTranslatorService:
         }
 
     def _translate_openai(self, project_id: int, unit_id: int, source_text: str, cfg: Dict[str, Any]) -> Optional[str]:
-        api_key = os.getenv(str(cfg.get("api_key_env", "OPENAI_API_KEY")), "").strip()
+        # 优先使用环境变量，其次使用数据库存储的 key
+        api_key = os.getenv(str(cfg.get("api_key_env", "MOONSHOT_API_KEY")), "").strip()
+        if not api_key:
+            api_key = str(cfg.get("api_key", "")).strip()
         if not api_key:
             return None
+
         ctx = self._translation_context(project_id, unit_id)
-        system_text = (
-            "You are a professional translator. Keep structure, references and footnote markers unchanged in count. "
-            "Prefer glossary mappings when provided."
-        )
+
+        # 构建高质量翻译系统提示词
+        system_parts = [
+            "你是一位资深文学翻译专家，专注于中英双语翻译，精通原文风格还原与目标语言表达。",
+            "翻译时请遵循以下原则：",
+            "1. 忠实原文：准确传达原文含义，不增删内容；",
+            "2. 保留标记：所有脚注标记（如 [1]、^1、(1)）必须原样保留，数量与原文一致；",
+            "3. 风格一致：保持与前文已确认译文的语言风格、用词习惯一致；",
+            "4. 术语统一：严格遵循术语表中的标准译法；",
+            "5. 仅输出译文，不附加解释或注释。",
+        ]
         if ctx["prompt"]:
-            system_text += "\nUser requirements:\n" + ctx["prompt"]
+            system_parts.append(f"\n用户特殊要求：\n{ctx['prompt']}")
+        system_text = "\n".join(system_parts)
 
         examples: List[Dict[str, str]] = []
         for e in ctx["few_shot"]:
-            examples.append({"role": "user", "content": f"Source:\n{e['source']}"})
-            examples.append({"role": "assistant", "content": f"Target:\n{e['target']}"})
+            examples.append({"role": "user", "content": f"原文：\n{e['source']}"})
+            examples.append({"role": "assistant", "content": f"译文：\n{e['target']}"})
 
-        glossary_lines = "\n".join(f"- {g['source']} => {g['target']}" for g in ctx["glossary"][:20])
-        user_text = (
-            f"Project unit seq: {ctx['seq']}\n"
-            f"Previous unit summary: {ctx['previous_summary']}\n"
-            f"Glossary:\n{glossary_lines}\n\n"
-            f"Translate this source text:\n{source_text}"
-        )
+        glossary_lines = "\n".join(f"- {g['source']} → {g['target']}" for g in ctx["glossary"][:30])
+        context_parts = [f"当前单元序号：{ctx['seq']}"]
+        if ctx["previous_summary"]:
+            context_parts.append(f"前一单元摘要（供参考）：{ctx['previous_summary']}")
+        if glossary_lines:
+            context_parts.append(f"术语表（请严格遵守）：\n{glossary_lines}")
+        context_parts.append(f"\n请将以下原文翻译为中文：\n\n{source_text}")
+        user_text = "\n".join(context_parts)
 
         payload = {
-            "model": str(cfg.get("model", "gpt-4.1-mini")),
+            "model": str(cfg.get("model", "moonshot-v1-32k")),
             "messages": [
                 {"role": "system", "content": system_text},
                 *examples,
                 {"role": "user", "content": user_text},
             ],
-            "temperature": float(cfg.get("temperature", 0.2)),
+            "temperature": float(cfg.get("temperature", 0.3)),
         }
-        data = json.dumps(payload).encode("utf-8")
-        api_base = str(cfg.get("api_base", "https://api.openai.com/v1")).rstrip("/")
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        api_base = str(cfg.get("api_base", "https://api.moonshot.cn/v1")).rstrip("/")
         url = f"{api_base}/chat/completions"
         req = urllib.request.Request(
             url,
             data=data,
             headers={
-                "Content-Type": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
                 "Authorization": f"Bearer {api_key}",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             content = body["choices"][0]["message"]["content"]
             return str(content).strip()
-        except (urllib.error.URLError, KeyError, ValueError):
-            return None
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"API 请求失败 (HTTP {e.code}): {err_body[:300]}") from e
+        except (urllib.error.URLError, KeyError, ValueError) as e:
+            raise RuntimeError(f"API 调用异常: {e}") from e
 
     def _mock_translate(self, text: str) -> str:
         lines = text.splitlines()
@@ -899,42 +933,120 @@ class AgenticTranslatorService:
             x = re.sub(r"\n{3,}", "\n\n", x)
         return x.strip() + "\n"
 
-    def _smart_split(self, text: str) -> List[Tuple[str, str]]:
-        lines = text.splitlines()
-        chunks: List[Tuple[str, List[str]]] = []
-        current_title = "Unit 1"
-        current_body: List[str] = []
+    def _clean_text_rules(self, text: str) -> str:
+        """Rule-based cleaning: normalize line endings, strip page numbers, fix hyphenated breaks."""
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+        # Remove standalone page-number lines: bare digits, or "- N -" / "— N —"
+        text = re.sub(r"^\s*[-—]?\s*\d+\s*[-—]?\s*$", "", text, flags=re.MULTILINE)
+        # Remove "Page N" / "第N页" lines
+        text = re.sub(r"^\s*(Page\s+\d+|第\s*\d+\s*页)\s*$", "", text, flags=re.MULTILINE | re.IGNORECASE)
+        # Fix PDF hyphenated line-break: "word-\nnext" → "wordnext"
+        text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
+        # Collapse 3+ blank lines to 2
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
 
-        def flush() -> None:
-            nonlocal current_body, current_title
-            body = "\n".join(current_body).strip()
-            if body:
-                chunks.append((current_title, current_body[:]))
-            current_body = []
+    def _chunk_text_for_llm(self, text: str, max_chars: int = 3000) -> List[str]:
+        """Split text into LLM-sized chunks at natural (double-newline) boundaries."""
+        if len(text) <= max_chars:
+            return [text]
+        # Prefer splitting at paragraph breaks; fall back to line breaks
+        sep = "\n\n" if "\n\n" in text else "\n"
+        parts = text.split(sep)
+        chunks: List[str] = []
+        current: List[str] = []
+        current_len = 0
+        for part in parts:
+            part_len = len(part) + len(sep)
+            if current and current_len + part_len > max_chars:
+                chunks.append(sep.join(current))
+                current = [part]
+                current_len = part_len
+            else:
+                current.append(part)
+                current_len += part_len
+        if current:
+            chunks.append(sep.join(current))
+        return chunks
 
-        for line in lines:
-            stripped = line.strip()
-            if CHAPTER_HEADING.match(stripped):
-                flush()
-                current_title = stripped
-                continue
-            current_body.append(line)
+    def _llm_build_paragraphs(self, project_id: int, text: str) -> List[str]:
+        """Use LLM to reformat text into clean paragraphs; falls back to rule-based if unavailable."""
+        cfg = self.get_translator_config(project_id)
+        api_key = os.getenv(str(cfg.get("api_key_env", "MOONSHOT_API_KEY")), "").strip()
+        if not api_key:
+            api_key = str(cfg.get("api_key", "")).strip()
+        use_llm = bool(api_key) and int(cfg.get("enabled", 0)) == 1
 
-        flush()
-        if not chunks:
-            return self._manual_fallback_split(text)
-        return [(title, "\n".join(body).strip()) for title, body in chunks]
+        chunks = self._chunk_text_for_llm(text, max_chars=3000)
+        all_paragraphs: List[str] = []
+        for chunk in chunks:
+            if use_llm:
+                paras = self._llm_segment_chunk(cfg, api_key, chunk)
+            else:
+                paras = self._rule_fallback_paragraphs(chunk)
+            all_paragraphs.extend(paras)
 
-    def _manual_fallback_split(self, text: str) -> List[Tuple[str, str]]:
-        paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+        # Merge consecutive very-short paragraphs (headings, fragments)
+        return self._merge_short_paragraphs(all_paragraphs, min_chars=80)
+
+    def _llm_segment_chunk(self, cfg: Dict[str, Any], api_key: str, chunk: str) -> List[str]:
+        """Ask LLM to reassemble a text chunk into proper paragraphs (double-newline separated)."""
+        system_text = (
+            "你是专业的文本整理专家。请将以下原始文本整理为规范的段落格式，要求：\n"
+            "1. 将属于同一语义段落的碎行合并（修复 PDF 提取导致的换行截断）\n"
+            "2. 不同语义段落之间保留空行（用两个换行符分隔）\n"
+            "3. 不添加、删除、修改任何实质性文字内容，保持原文语言不变\n"
+            "4. 删除孤立的页码行、页眉、页脚\n"
+            "5. 只输出整理后的纯文本，不加任何说明或注释"
+        )
+        payload = {
+            "model": str(cfg.get("model", "moonshot-v1-32k")),
+            "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": chunk},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 4096,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        api_base = str(cfg.get("api_base", "https://api.moonshot.cn/v1")).rstrip("/")
+        req = urllib.request.Request(
+            f"{api_base}/chat/completions",
+            data=data,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            result = str(body["choices"][0]["message"]["content"]).strip()
+            paras = [p.strip() for p in re.split(r"\n{2,}", result) if p.strip()]
+            return paras if paras else self._rule_fallback_paragraphs(chunk)
+        except Exception:
+            # LLM failed → fall back to rule-based for this chunk
+            return self._rule_fallback_paragraphs(chunk)
+
+    def _rule_fallback_paragraphs(self, text: str) -> List[str]:
+        """Rule-based paragraph detection used when LLM is unavailable."""
+        paras = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+        if not paras:
+            paras = [p.strip() for p in text.split("\n") if p.strip()]
+        return paras
+
+    def _merge_short_paragraphs(self, paras: List[str], min_chars: int = 80) -> List[str]:
+        """Merge consecutive very-short paragraphs to avoid fragment units."""
         if not paras:
             return []
-        size = 8
-        out = []
-        for i in range(0, len(paras), size):
-            part = paras[i : i + size]
-            out.append((f"Unit {len(out)+1}", "\n\n".join(part)))
-        return out
+        result = [paras[0]]
+        for p in paras[1:]:
+            if len(result[-1]) < min_chars:
+                result[-1] = result[-1] + "\n\n" + p
+            else:
+                result.append(p)
+        return result
 
     def _guess_term_replacements(self, old_text: str, new_text: str) -> List[Tuple[str, str]]:
         old_tokens = WORD_PATTERN.findall(old_text)[:50]

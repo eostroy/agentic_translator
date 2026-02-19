@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
+"""
+Agentic Translator Server
+=========================
+
+Architecture: Two decoupled modules
+- Module A: Import & Clean (File upload, text cleaning, unit splitting)
+- Module B: Translation (Unit translation, strategy, glossary, sync)
+
+Routes are grouped by module below.
+"""
 import json
 import mimetypes
 import re
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -48,343 +59,355 @@ def _parse_file_upload(handler: BaseHTTPRequestHandler):
         if part.lower().startswith("boundary="):
             boundary = part[9:].strip().strip('"')
             break
+
     if not boundary:
-        raise ValueError("No boundary found in Content-Type")
+        raise ValueError("Missing boundary in Content-Type")
 
-    sep = ("--" + boundary).encode()
-    for seg in raw_body.split(sep):
-        if not seg or seg.startswith(b"--"):
+    boundary_bytes = ("--" + boundary).encode("utf-8")
+    parts = raw_body.split(boundary_bytes)
+
+    for part in parts:
+        part = part.strip()
+        if not part or part == b"--":
             continue
-        if seg.startswith(b"\r\n"):
-            seg = seg[2:]
-        split_idx = seg.find(b"\r\n\r\n")
-        if split_idx == -1:
+
+        header_end = part.find(b"\r\n\r\n")
+        if header_end == -1:
             continue
-        header_block = seg[:split_idx].decode("utf-8", errors="replace")
-        file_data = seg[split_idx + 4:]
-        if file_data.endswith(b"\r\n"):
-            file_data = file_data[:-2]
+
+        headers = part[:header_end].decode("utf-8", errors="ignore")
+        body = part[header_end + 4 :]
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+
         filename = None
-        for line in header_block.splitlines():
-            if "content-disposition" in line.lower() and "filename=" in line.lower():
-                for token in line.split(";"):
-                    token = token.strip()
-                    if token.lower().startswith("filename="):
-                        filename = token[9:].strip().strip("\"'")
-                        break
+        for line in headers.split("\r\n"):
+            if line.lower().startswith("content-disposition"):
+                match = re.search(r'filename="([^"]+)"', line)
+                if match:
+                    filename = match.group(1)
+
         if filename:
-            return filename, file_data
-    raise ValueError("No file part found in multipart upload")
+            return filename, body
 
-
-def _serve_file(handler: BaseHTTPRequestHandler, file_path: Path) -> bool:
-    if not file_path.exists() or not file_path.is_file():
-        return False
-    body = file_path.read_bytes()
-    mime, _ = mimetypes.guess_type(str(file_path))
-    handler.send_response(200)
-    handler.send_header("Content-Type", (mime or "application/octet-stream") + "; charset=utf-8" if (mime or "").startswith("text/") else (mime or "application/octet-stream"))
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
-    return True
+    raise ValueError("No file found in upload")
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # Suppress default logging
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html"):
-            if _serve_file(self, FRONTEND_DIST / "index.html"):
+        # ========== Module A: Import & Clean ==========
+        if path == "/api/health":
+            return _json(self, 200, {"status": "ok", "modules": ["import_clean", "translation"]})
+
+        if path == "/api/projects":
+            data = SERVICE.list_projects()
+            return _json(self, 200, {"projects": data})
+
+        if path.startswith("/api/projects/"):
+            parts = path.split("/")
+            if len(parts) >= 4:
+                project_id = int(parts[3])
+
+                # Import & Clean: Project details
+                if len(parts) == 4:
+                    proj = SERVICE.get_project(project_id)
+                    return _json(self, 200, proj)
+
+                # Import & Clean: Document/units list
+                if len(parts) >= 5 and parts[4] == "units":
+                    if len(parts) == 5:
+                        units = SERVICE.list_units(project_id)
+                        return _json(self, 200, {"units": units})
+                    if len(parts) == 6:
+                        unit_id = int(parts[5])
+                        unit = SERVICE.get_unit(project_id, unit_id)
+                        return _json(self, 200, unit)
+
+                # Translation: Configuration
+                if len(parts) == 5 and parts[4] == "translator-config":
+                    cfg = SERVICE.get_translator_config(project_id)
+                    return _json(self, 200, cfg)
+
+                if len(parts) == 5 and parts[4] == "prompts":
+                    rows = SERVICE.list_prompts(project_id)
+                    return _json(self, 200, {"prompts": rows})
+
+                if len(parts) == 5 and parts[4] == "skills":
+                    rows = SERVICE.list_skills(project_id)
+                    return _json(self, 200, {"skills": rows})
+
+                # Translation: Glossary
+                if len(parts) == 5 and parts[4] == "glossary":
+                    terms = SERVICE.list_glossary(project_id)
+                    return _json(self, 200, {"terms": terms})
+
+                # Translation: Sync events
+                if len(parts) >= 5 and parts[4] == "sync-events":
+                    if len(parts) == 5:
+                        events = SERVICE.list_sync_events(project_id)
+                        return _json(self, 200, {"events": events})
+                    if len(parts) == 7 and parts[6] == "diffs":
+                        event_id = int(parts[5])
+                        diffs = SERVICE.get_sync_diffs(event_id)
+                        return _json(self, 200, {"diffs": diffs})
+
+        # Static files
+        if FRONTEND_DIST.exists():
+            static_file = FRONTEND_DIST / path.lstrip("/")
+            if static_file.is_file():
+                self.send_response(200)
+                ctype, _ = mimetypes.guess_type(str(static_file))
+                self.send_header("Content-Type", ctype or "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(static_file.read_bytes())
                 return
-            return _json(
-                self,
-                200,
-                {
-                    "message": "Frontend dist not found. Run `cd agentic_translator/frontend && npm run dev` and open http://127.0.0.1:5174",
-                },
-            )
-        if not path.startswith("/api/"):
-            # Serve built frontend assets if available.
-            if _serve_file(self, FRONTEND_DIST / path.lstrip("/")):
+
+            index_file = FRONTEND_DIST / "index.html"
+            if index_file.is_file():
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(index_file.read_bytes())
                 return
 
-        try:
-            if path == "/api/health":
-                return _json(self, 200, {"ok": True})
-
-            if path == "/api/projects":
-                return _json(self, 200, {"projects": SERVICE.list_projects()})
-
-            m = re.fullmatch(r"/api/projects/(\d+)", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, SERVICE.get_project(pid))
-
-            m = re.fullmatch(r"/api/projects/(\d+)/units", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, {"units": SERVICE.list_units(pid)})
-
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                return _json(self, 200, SERVICE.get_unit(pid, uid))
-
-            m = re.fullmatch(r"/api/projects/(\d+)/prompts", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, {"prompts": SERVICE.list_prompts(pid)})
-
-            m = re.fullmatch(r"/api/projects/(\d+)/skills", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, {"skills": SERVICE.list_skills(pid)})
-
-            m = re.fullmatch(r"/api/projects/(\d+)/translator-config", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, SERVICE.get_translator_config(pid))
-
-            m = re.fullmatch(r"/api/projects/(\d+)/glossary", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, {"terms": SERVICE.list_glossary(pid)})
-
-            m = re.fullmatch(r"/api/projects/(\d+)/sync-events", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, {"sync_events": SERVICE.list_sync_events(pid)})
-
-            m = re.fullmatch(r"/api/projects/(\d+)/sync-events/(\d+)/diffs", path)
-            if m:
-                pid = int(m.group(1))
-                sid = int(m.group(2))
-                return _json(self, 200, {"sync_diffs": SERVICE.list_sync_diffs(pid, sid)})
-
-            _json(self, 404, {"error": "not found"})
-        except Exception as exc:
-            _json(self, 500, {"error": str(exc)})
+        return _json(self, 404, {"error": "Not found"})
 
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        try:
-            # File upload route must be handled before _read_json (different body format)
-            m = re.fullmatch(r"/api/projects/(\d+)/upload", path)
-            if m:
-                pid = int(m.group(1))
-                content_type = self.headers.get("Content-Type", "")
-                if "multipart/form-data" not in content_type:
-                    return _json(self, 400, {"error": "Expected multipart/form-data"})
-                filename, file_data = _parse_file_upload(self)
-                suffix = Path(filename).suffix.lower()
-                allowed = {".txt", ".pdf", ".docx", ".csv", ".xlsx", ".json"}
-                if suffix not in allowed:
-                    return _json(self, 400, {"error": f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(allowed))}"})
-                safe_name = re.sub(r"[^\w.\-]", "_", filename)
-                save_path = UPLOAD_DIR / f"project_{pid}_{safe_name}"
-                save_path.write_bytes(file_data)
-                if suffix in (".csv", ".xlsx", ".json"):
-                    unit_ids = SERVICE.import_structured_pairs(pid, str(save_path))
-                    return _json(self, 200, {"type": "structured", "unit_ids": unit_ids, "count": len(unit_ids)})
-                else:
-                    result = SERVICE.import_text_document(pid, str(save_path))
-                    if result["char_count"] == 0:
-                        return _json(self, 422, {"error": "PDF 似乎是扫描件（未检测到可提取文字）。请使用含可选取文字的 PDF，或改用 .txt / .docx 格式。"})
-                    return _json(self, 200, {"type": "text", "document_id": result["document_id"], "char_count": result["char_count"]})
 
-            data = _read_json(self)
+        # ========== Module A: Import & Clean ==========
+        if path == "/api/init":
+            SERVICE.init()
+            return _json(self, 200, {"initialized": True})
 
-            if path == "/api/init":
-                SERVICE.init()
-                return _json(self, 200, {"ok": True})
+        if path == "/api/projects":
+            body = _read_json(self)
+            pid = SERVICE.create_project(body.get("name"), body.get("source_lang"), body.get("target_lang"))
+            return _json(self, 200, {"project_id": pid})
 
-            if path == "/api/projects":
-                pid = SERVICE.create_project(
-                    data.get("name", "demo"), data.get("source_lang", "en"), data.get("target_lang", "zh")
-                )
-                return _json(self, 200, {"project_id": pid})
+        if path.startswith("/api/projects/"):
+            parts = path.split("/")
+            if len(parts) >= 4:
+                project_id = int(parts[3])
 
-            m = re.fullmatch(r"/api/projects/(\d+)/manual-pair", path)
-            if m:
-                pid = int(m.group(1))
-                uid = SERVICE.add_manual_pair(pid, str(data.get("source", "")), str(data.get("target", "")), str(data.get("title", "Manual Unit")))
-                return _json(self, 200, {"unit_id": uid})
+                # Import & Clean: File upload
+                if len(parts) == 5 and parts[4] == "upload":
+                    try:
+                        filename, data = _parse_file_upload(self)
+                        saved_path = UPLOAD_DIR / filename
+                        saved_path.write_bytes(data)
+                        suffix = saved_path.suffix.lower()
+                        if suffix in (".csv", ".xlsx", ".json"):
+                            # Structured bilingual files → create units directly
+                            unit_ids = SERVICE.import_structured_pairs(project_id, str(saved_path))
+                            result = {"unit_ids": unit_ids, "count": len(unit_ids)}
+                        else:
+                            # Text documents (.txt / .pdf / .docx) → create document for splitting
+                            result = SERVICE.import_text_document(project_id, str(saved_path))
+                            if result.get("char_count", 0) == 0:
+                                return _json(self, 422, {"error": "文件内容为空，可能是扫描版 PDF，请使用文本版 PDF 或改用 .txt 格式"})
+                        return _json(self, 200, result)
+                    except Exception as e:
+                        return _json(self, 400, {"error": str(e)})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/import-structured", path)
-            if m:
-                pid = int(m.group(1))
-                unit_ids = SERVICE.import_structured_records(pid, data.get("records", []))
-                return _json(self, 200, {"unit_ids": unit_ids})
+                # Import & Clean: Manual pair import
+                if len(parts) == 5 and parts[4] == "manual-pair":
+                    body = _read_json(self)
+                    unit_id = SERVICE.add_manual_pair(
+                        project_id,
+                        body.get("source_text"),
+                        body.get("target_text"),
+                        body.get("seq"),
+                    )
+                    return _json(self, 200, {"unit_id": unit_id})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/import-text", path)
-            if m:
-                pid = int(m.group(1))
-                text = str(data.get("text", ""))
-                if not text.strip():
-                    return _json(self, 400, {"error": "text is required"})
-                p = UPLOAD_DIR / f"project_{pid}.txt"
-                p.write_text(text, encoding="utf-8")
-                result = SERVICE.import_text_document(pid, str(p))
-                return _json(self, 200, result)
+                # Import & Clean: Structured import
+                if len(parts) == 5 and parts[4] == "import-structured":
+                    body = _read_json(self)
+                    unit_ids = SERVICE.import_structured_pairs(project_id, body.get("path"))
+                    return _json(self, 200, {"unit_ids": unit_ids})
 
-            m = re.fullmatch(r"/api/documents/(\d+)/clean-preview", path)
-            if m:
-                out = SERVICE.create_clean_preview(
-                    int(m.group(1)),
-                    bool(data.get("remove_headers", True)),
-                    bool(data.get("normalize_blank_lines", True)),
-                )
-                return _json(self, 200, out)
+                # Import & Clean: Text import (paste)
+                if len(parts) == 5 and parts[4] == "import-text":
+                    body = _read_json(self)
+                    text = body.get("text", "")
+                    if not text.strip():
+                        return _json(self, 400, {"error": "文本内容不能为空"})
+                    # Write to a temp .txt file so import_text_document can read it
+                    tmp_path = UPLOAD_DIR / f"paste_{project_id}_{uuid.uuid4().hex[:8]}.txt"
+                    tmp_path.write_text(text, encoding="utf-8")
+                    result = SERVICE.import_text_document(project_id, str(tmp_path))
+                    return _json(self, 200, result)
 
-            m = re.fullmatch(r"/api/clean/(\d+)/confirm", path)
-            if m:
-                SERVICE.confirm_clean_version(int(m.group(1)))
-                return _json(self, 200, {"ok": True})
+                # Import & Clean: Clean preview
+                if path.startswith("/api/documents/") and len(parts) == 4 and parts[3].isdigit():
+                    doc_id = int(parts[3])
+                    if parts[4] == "clean-preview":
+                        out = SERVICE.create_clean_preview(doc_id)
+                        return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/split", path)
-            if m:
-                pid = int(m.group(1))
-                created = SERVICE.split_units(pid, int(data["document_id"]), mode=str(data.get("mode", "smart")))
-                return _json(self, 200, {"created_units": created})
+                # Import & Clean: Confirm clean & split
+                if path.startswith("/api/clean/"):
+                    if len(parts) == 4 and parts[3].isdigit():
+                        clean_version_id = int(parts[3])
+                        if parts[4] == "confirm":
+                            out = SERVICE.confirm_clean_version(clean_version_id)
+                            return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)/split", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                out = SERVICE.split_unit(pid, uid, separator_regex=str(data.get("separator_regex", r"\n\s*\n")))
-                return _json(self, 200, out)
+                # Import & Clean: Split units
+                if len(parts) == 5 and parts[4] == "split":
+                    body = _read_json(self)
+                    count = SERVICE.split_units(
+                        project_id, body.get("document_id"), body.get("mode", "smart")
+                    )
+                    return _json(self, 200, {"units_created": count})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/merge", path)
-            if m:
-                pid = int(m.group(1))
-                out = SERVICE.merge_units(pid, int(data["first_unit_id"]), int(data["second_unit_id"]))
-                return _json(self, 200, out)
+                # Import & Clean: Unit manipulation
+                if len(parts) >= 6 and parts[4] == "units":
+                    if len(parts) == 7 and parts[6] == "split":
+                        unit_id = int(parts[5])
+                        body = _read_json(self)
+                        new_ids = SERVICE.split_single_unit(
+                            project_id, unit_id, body.get("split_points", [])
+                        )
+                        return _json(self, 200, {"new_unit_ids": new_ids})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/prompt", path)
-            if m:
-                pid = int(m.group(1))
-                prompt_id = SERVICE.set_prompt(pid, str(data.get("content", "")))
-                return _json(self, 200, {"prompt_id": prompt_id})
+                    if len(parts) == 5 and parts[4] == "units" and "merge" in self.path:
+                        body = _read_json(self)
+                        new_id = SERVICE.merge_units(project_id, body.get("unit_ids", []))
+                        return _json(self, 200, {"merged_unit_id": new_id})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/few-shot", path)
-            if m:
-                pid = int(m.group(1))
-                fid = SERVICE.add_few_shot(pid, str(data.get("source", "")), str(data.get("target", "")), str(data.get("note", "")))
-                return _json(self, 200, {"few_shot_id": fid})
+                    # ========== Module B: Translation ==========
+                    if len(parts) == 7:
+                        unit_id = int(parts[5])
+                        action = parts[6]
 
-            m = re.fullmatch(r"/api/projects/(\d+)/scan-features", path)
-            if m:
-                pid = int(m.group(1))
-                return _json(self, 200, SERVICE.scan_features(pid))
+                        # Translation: Translate unit
+                        if action == "translate":
+                            out = SERVICE.translate_unit(project_id, unit_id)
+                            return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/skills/generate", path)
-            if m:
-                pid = int(m.group(1))
-                sid = SERVICE.generate_skills(pid)
-                return _json(self, 200, {"skills_id": sid})
+                        # Translation: Extract terms
+                        if action == "extract-terms":
+                            terms = SERVICE.extract_terms_from_unit(project_id, unit_id)
+                            return _json(self, 200, {"terms": terms})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/skills/update", path)
-            if m:
-                pid = int(m.group(1))
-                SERVICE.update_skills_content(pid, int(data["skills_version"]), data["content_json"])
-                return _json(self, 200, {"ok": True})
+                        # Translation: Confirm unit
+                        if action == "confirm":
+                            out = SERVICE.confirm_unit(project_id, unit_id)
+                            return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/translator-config", path)
-            if m:
-                pid = int(m.group(1))
-                out = SERVICE.set_translator_config(
-                    pid,
-                    provider=data.get("provider"),
-                    model=data.get("model"),
-                    api_base=data.get("api_base"),
-                    api_key_env=data.get("api_key_env"),
-                    temperature=data.get("temperature"),
-                    enabled=data.get("enabled"),
-                )
-                return _json(self, 200, out)
+                        # Translation: Edit unit
+                        if action == "edit":
+                            body = _read_json(self)
+                            out = SERVICE.edit_unit(
+                                project_id, unit_id,
+                                body.get("source"), body.get("target")
+                            )
+                            return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/strategy/confirm", path)
-            if m:
-                pid = int(m.group(1))
-                SERVICE.confirm_strategy(pid, int(data["prompt_version"]), int(data["skills_version"]))
-                return _json(self, 200, {"ok": True})
+                # Translation: Strategy configuration
+                if len(parts) == 5 and parts[4] == "prompt":
+                    body = _read_json(self)
+                    vid = SERVICE.set_prompt(project_id, body.get("content"))
+                    return _json(self, 200, {"version": vid})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/glossary/upsert", path)
-            if m:
-                pid = int(m.group(1))
-                term_id = SERVICE.upsert_glossary_term(
-                    pid,
-                    str(data["source_term"]),
-                    str(data["target_term"]),
-                    data.get("aliases", []),
-                    int(data.get("priority", 1)),
-                    str(data.get("scope", "global")),
-                )
-                return _json(self, 200, {"term_id": term_id})
+                if len(parts) == 5 and parts[4] == "few-shot":
+                    body = _read_json(self)
+                    fid = SERVICE.add_few_shot(
+                        project_id,
+                        body.get("source"),
+                        body.get("target"),
+                        body.get("note", ""),
+                    )
+                    return _json(self, 200, {"few_shot_id": fid})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)/extract-terms", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                terms = SERVICE.extract_new_terms(pid, uid, int(data.get("top_n", 20)))
-                return _json(self, 200, {"terms": terms})
+                if len(parts) == 5 and parts[4] == "scan-features":
+                    features = SERVICE.scan_features(project_id)
+                    return _json(self, 200, {"features": features})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)/translate", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                return _json(self, 200, SERVICE.translate_unit(pid, uid))
+                if len(parts) == 5 and parts[4] == "skills":
+                    if len(parts) == 6 and parts[5] == "generate":
+                        body = _read_json(self)
+                        skills = SERVICE.generate_skills(project_id, body.get("auto", True))
+                        return _json(self, 200, {"skills": skills})
+                    if len(parts) == 6 and parts[5] == "update":
+                        body = _read_json(self)
+                        vid = SERVICE.update_skills(project_id, body.get("content"))
+                        return _json(self, 200, {"version": vid})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)/confirm", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                out = SERVICE.confirm_unit(pid, uid, mismatch_policy=str(data.get("mismatch_policy", "warn_block")))
-                return _json(self, 200, out)
+                if len(parts) == 5 and parts[4] == "strategy":
+                    if len(parts) == 6 and parts[5] == "confirm":
+                        body = _read_json(self)
+                        out = SERVICE.confirm_strategy(
+                            project_id, body.get("prompt_version"), body.get("skills_version")
+                        )
+                        return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/units/(\d+)/edit", path)
-            if m:
-                pid = int(m.group(1))
-                uid = int(m.group(2))
-                sync_event_id = SERVICE.edit_unit(pid, uid, data.get("source"), data.get("target"))
-                return _json(self, 200, {"sync_event_id": sync_event_id})
+                # Translation: Glossary
+                if len(parts) == 5 and parts[4] == "glossary":
+                    body = _read_json(self)
+                    tid = SERVICE.upsert_glossary_term(
+                        project_id,
+                        body.get("source_term"),
+                        body.get("target_term"),
+                        body.get("context", ""),
+                    )
+                    return _json(self, 200, {"term_id": tid})
 
-            m = re.fullmatch(r"/api/projects/(\d+)/sync-events/(\d+)/strategy", path)
-            if m:
-                pid = int(m.group(1))
-                sid = int(m.group(2))
-                out = SERVICE.set_sync_strategy(pid, sid, str(data.get("strategy", "suggestive_sync")))
-                return _json(self, 200, out)
+                # Translation: Sync handling
+                if len(parts) == 7 and parts[4] == "sync-events":
+                    event_id = int(parts[5])
+                    if parts[6] == "strategy":
+                        body = _read_json(self)
+                        out = SERVICE.set_sync_strategy(event_id, body.get("strategy"))
+                        return _json(self, 200, out)
+                    if parts[6] == "apply-all":
+                        out = SERVICE.apply_all_sync_diffs(event_id)
+                        return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/sync-diffs/(\d+)/apply", path)
-            if m:
-                pid = int(m.group(1))
-                did = int(m.group(2))
-                out = SERVICE.apply_sync_diff(pid, did, bool(data.get("accept", True)))
-                return _json(self, 200, out)
+                if len(parts) == 5 and parts[4] == "sync-diffs":
+                    body = _read_json(self)
+                    diff_id = body.get("diff_id")
+                    out = SERVICE.apply_sync_diff(diff_id)
+                    return _json(self, 200, out)
 
-            m = re.fullmatch(r"/api/projects/(\d+)/sync-events/(\d+)/apply-all", path)
-            if m:
-                pid = int(m.group(1))
-                sid = int(m.group(2))
-                out = SERVICE.apply_sync_event_all(pid, sid, bool(data.get("accept", True)))
-                return _json(self, 200, out)
+                # Translation: Config
+                if len(parts) == 5 and parts[4] == "translator-config":
+                    body = _read_json(self)
+                    out = SERVICE.set_translator_config(
+                        project_id,
+                        provider=body.get("provider"),
+                        model=body.get("model"),
+                        api_base=body.get("api_base"),
+                        api_key=body.get("api_key"),
+                        temperature=body.get("temperature", 0.3),
+                        enabled=body.get("enabled", False),
+                    )
+                    return _json(self, 200, out)
 
-            return _json(self, 404, {"error": "not found"})
-        except Exception as exc:
-            return _json(self, 500, {"error": str(exc)})
+        return _json(self, 404, {"error": "Not found"})
 
 
-def main():
-    port = 8008
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Agentic Translator backend running at http://127.0.0.1:{port}")
+def run(host: str = "127.0.0.1", port: int = 8008):
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Agentic Translator Server running at http://{host}:{port}")
+    print(f"Modules: Import & Clean + Translation")
+    print(f"Frontend: {'enabled' if FRONTEND_DIST.exists() else 'not built'}")
     server.serve_forever()
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8008)
+    args = parser.parse_args()
+    run(args.host, args.port)

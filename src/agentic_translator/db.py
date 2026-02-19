@@ -182,11 +182,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE TABLE IF NOT EXISTS translator_configs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL UNIQUE,
-  provider TEXT NOT NULL DEFAULT 'mock',
-  model TEXT NOT NULL DEFAULT 'gpt-4.1-mini',
-  api_base TEXT NOT NULL DEFAULT 'https://api.openai.com/v1',
-  api_key_env TEXT NOT NULL DEFAULT 'OPENAI_API_KEY',
-  temperature REAL NOT NULL DEFAULT 0.2,
+  provider TEXT NOT NULL DEFAULT 'moonshot',
+  model TEXT NOT NULL DEFAULT 'moonshot-v1-32k',
+  api_base TEXT NOT NULL DEFAULT 'https://api.moonshot.cn/v1',
+  api_key_env TEXT NOT NULL DEFAULT 'MOONSHOT_API_KEY',
+  api_key TEXT NOT NULL DEFAULT '',
+  temperature REAL NOT NULL DEFAULT 0.3,
   enabled INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -200,6 +201,14 @@ def init_db(db_path: str) -> None:
     conn = sqlite3.connect(path)
     try:
         conn.executescript(SCHEMA_SQL)
+        # Migrations: add columns that may not exist in older DBs
+        for migration in [
+            "ALTER TABLE translator_configs ADD COLUMN api_key TEXT NOT NULL DEFAULT ''",
+        ]:
+            try:
+                conn.execute(migration)
+            except sqlite3.OperationalError:
+                pass  # column already exists
         conn.commit()
     finally:
         conn.close()

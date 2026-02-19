@@ -1,4 +1,26 @@
-# Backend Status (MVP+)
+# Project Status
+
+## Architecture Refactor (2026-02-19)
+
+### Modules (Decoupled)
+- **Module A: Import & Clean** - File upload, text cleaning, unit splitting
+- **Module B: Translation** - Unit translation, strategy, glossary, sync
+
+### Frontend Structure
+- `App.tsx` - Top navigation with Import/Translate tabs
+- `ImportClean.tsx` - Import & Clean workflow (new page)
+- `Translate.tsx` - Translation workspace (English UI, collapsible panels)
+
+### UI Improvements
+- **Collapsible Panels** (Gentle approach):
+  - API Config: collapsed by default
+  - Strategy: expanded by default (commonly used)
+  - Unit Info: collapsed by default
+  - Logs: collapsed by default
+- **Internationalization**: All UI text in English
+- **Simplified Layout**: Reduced visual clutter
+
+## Backend Status (MVP+)
 
 ## 已实现核心能力
 
