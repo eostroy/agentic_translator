@@ -101,6 +101,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        # ========== Global AI config ==========
+        if path == "/api/config/ai":
+            cfg = SERVICE.get_global_ai_config()
+            safe = {k: v for k, v in cfg.items() if k != "api_key"}
+            return _json(self, 200, safe)
+
         # ========== Module A: Import & Clean ==========
         if path == "/api/health":
             return _json(self, 200, {"status": "ok", "modules": ["import_clean", "translation"]})
@@ -114,10 +120,20 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) >= 4:
                 project_id = int(parts[3])
 
-                # Import & Clean: Project details
+                # Project management: Project details
                 if len(parts) == 4:
                     proj = SERVICE.get_project(project_id)
                     return _json(self, 200, proj)
+
+                # Project management: Documents
+                if len(parts) == 5 and parts[4] == "documents":
+                    docs = SERVICE.list_project_documents(project_id)
+                    return _json(self, 200, {"documents": docs})
+
+                # Project management: Audit log
+                if len(parts) == 5 and parts[4] == "audit-log":
+                    logs = SERVICE.list_audit_logs(project_id)
+                    return _json(self, 200, {"logs": logs})
 
                 # Import & Clean: Document/units list
                 if len(parts) >= 5 and parts[4] == "units":
@@ -129,10 +145,11 @@ class Handler(BaseHTTPRequestHandler):
                         unit = SERVICE.get_unit(project_id, unit_id)
                         return _json(self, 200, unit)
 
-                # Translation: Configuration
+                # Translation: Configuration (strip raw api_key before sending to client)
                 if len(parts) == 5 and parts[4] == "translator-config":
                     cfg = SERVICE.get_translator_config(project_id)
-                    return _json(self, 200, cfg)
+                    safe = {k: v for k, v in cfg.items() if k != "api_key"}
+                    return _json(self, 200, safe)
 
                 if len(parts) == 5 and parts[4] == "prompts":
                     rows = SERVICE.list_prompts(project_id)
@@ -182,6 +199,21 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        # ========== Global AI config ==========
+        if path == "/api/config/ai":
+            body = _read_json(self)
+            cfg = SERVICE.set_global_ai_config(
+                provider=body.get("provider"),
+                model=body.get("model"),
+                api_base=body.get("api_base"),
+                api_key=body.get("api_key"),
+                api_format=body.get("api_format"),
+                temperature=body.get("temperature"),
+                enabled=body.get("enabled"),
+            )
+            safe = {k: v for k, v in cfg.items() if k != "api_key"}
+            return _json(self, 200, safe)
+
         # ========== Module A: Import & Clean ==========
         if path == "/api/init":
             SERVICE.init()
@@ -196,6 +228,23 @@ class Handler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) >= 4:
                 project_id = int(parts[3])
+
+                # Project management: Delete project
+                if len(parts) == 5 and parts[4] == "delete":
+                    try:
+                        out = SERVICE.delete_project(project_id)
+                        return _json(self, 200, out)
+                    except Exception as e:
+                        return _json(self, 400, {"error": str(e)})
+
+                # Project management: Rename project
+                if len(parts) == 5 and parts[4] == "rename":
+                    body = _read_json(self)
+                    try:
+                        out = SERVICE.rename_project(project_id, body.get("name", ""))
+                        return _json(self, 200, out)
+                    except Exception as e:
+                        return _json(self, 400, {"error": str(e)})
 
                 # Import & Clean: File upload
                 if len(parts) == 5 and parts[4] == "upload":
@@ -271,18 +320,17 @@ class Handler(BaseHTTPRequestHandler):
 
                 # Import & Clean: Unit manipulation
                 if len(parts) >= 6 and parts[4] == "units":
+                    # POST /api/projects/{pid}/units/split  (split a unit at paragraph boundaries)
                     if len(parts) == 7 and parts[6] == "split":
                         unit_id = int(parts[5])
-                        body = _read_json(self)
-                        new_ids = SERVICE.split_single_unit(
-                            project_id, unit_id, body.get("split_points", [])
-                        )
-                        return _json(self, 200, {"new_unit_ids": new_ids})
+                        out = SERVICE.split_unit(project_id, unit_id)
+                        return _json(self, 200, out)
 
-                    if len(parts) == 5 and parts[4] == "units" and "merge" in self.path:
+                    # POST /api/projects/{pid}/units/merge  (merge multiple units)
+                    if len(parts) == 6 and parts[5] == "merge":
                         body = _read_json(self)
-                        new_id = SERVICE.merge_units(project_id, body.get("unit_ids", []))
-                        return _json(self, 200, {"merged_unit_id": new_id})
+                        out = SERVICE.merge_units_list(project_id, body.get("unit_ids", []))
+                        return _json(self, 200, out)
 
                     # ========== Module B: Translation ==========
                     if len(parts) == 7:
@@ -311,6 +359,18 @@ class Handler(BaseHTTPRequestHandler):
                                 project_id, unit_id,
                                 body.get("source"), body.get("target")
                             )
+                            return _json(self, 200, out)
+
+                        # Unit management: Delete
+                        if action == "delete":
+                            out = SERVICE.delete_unit(project_id, unit_id)
+                            return _json(self, 200, out)
+
+                        # Unit management: LLM recompose with adjacent units
+                        if action == "llm-recompose":
+                            body = _read_json(self)
+                            unit_ids = body.get("unit_ids", [unit_id])
+                            out = SERVICE.llm_recompose_units(project_id, unit_ids)
                             return _json(self, 200, out)
 
                 # Translation: Strategy configuration

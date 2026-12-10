@@ -192,6 +192,20 @@ CREATE TABLE IF NOT EXISTS translator_configs (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+
+-- Global AI config: single row, shared across all projects and all AI scenarios
+-- (split/recompose/translation). Per-project translator_configs can override.
+CREATE TABLE IF NOT EXISTS global_ai_config (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  provider TEXT NOT NULL DEFAULT 'moonshot',
+  model TEXT NOT NULL DEFAULT 'moonshot-v1-32k',
+  api_base TEXT NOT NULL DEFAULT 'https://api.moonshot.cn/v1',
+  api_key TEXT NOT NULL DEFAULT '',
+  api_format TEXT NOT NULL DEFAULT 'openai',
+  temperature REAL NOT NULL DEFAULT 0.3,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -204,6 +218,8 @@ def init_db(db_path: str) -> None:
         # Migrations: add columns that may not exist in older DBs
         for migration in [
             "ALTER TABLE translator_configs ADD COLUMN api_key TEXT NOT NULL DEFAULT ''",
+            "CREATE TABLE IF NOT EXISTS global_ai_config (id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT NOT NULL DEFAULT 'moonshot', model TEXT NOT NULL DEFAULT 'moonshot-v1-32k', api_base TEXT NOT NULL DEFAULT 'https://api.moonshot.cn/v1', api_key TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0.3, enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "ALTER TABLE global_ai_config ADD COLUMN api_format TEXT NOT NULL DEFAULT 'openai'",
         ]:
             try:
                 conn.execute(migration)

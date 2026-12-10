@@ -5,7 +5,8 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import {
   FileText, RefreshCw, CheckCircle2, Sparkles,
   ChevronRight, Loader2, BookOpen,
-  Settings, Eye, EyeOff, Zap, KeyRound, ChevronDown, ChevronUp
+  Settings, Eye, EyeOff, Zap, KeyRound, ChevronDown, ChevronUp,
+  Scissors, Merge, Trash2, WandSparkles,
 } from 'lucide-react'
 
 type Unit = {
@@ -34,6 +35,12 @@ type TxConfig = {
   has_api_key: boolean
   temperature: number
   enabled: number
+}
+
+type ContextMenu = {
+  x: number
+  y: number
+  unitId: number
 }
 
 const PROVIDER_PRESETS = {
@@ -101,6 +108,14 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
   const [busy, setBusy] = useState(false)
   const [lastError, setLastError] = useState<string | null>(null)
 
+  // Segment editing
+  const [editMode, setEditMode] = useState(false)
+  const [selectedUnitIds, setSelectedUnitIds] = useState<Set<number>>(new Set())
+
+  // Context menu
+  const [contextMenu, setContextMenu] = useState<ContextMenu | null>(null)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
+
   const [expandedPanels, setExpandedPanels] = useState({
     apiConfig: false,
     strategy: true,
@@ -115,19 +130,36 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
   const selectedUnit = useMemo(() => units.find((u) => u.id === selectedUnitId) || null, [units, selectedUnitId])
   const confirmedCount = useMemo(() => units.filter((u) => u.status === 'confirmed').length, [units])
 
-  // Infer strategyConfirmed from unit statuses (handles page refresh / session restore)
+  const ctxUnit = contextMenu ? units.find(u => u.id === contextMenu.unitId) : null
+  const ctxIdx = ctxUnit ? units.findIndex(u => u.id === contextMenu?.unitId) : -1
+  const ctxPrevUnit = ctxIdx > 0 ? units[ctxIdx - 1] : null
+  const ctxNextUnit = ctxIdx >= 0 && ctxIdx < units.length - 1 ? units[ctxIdx + 1] : null
+
+  // Infer strategyConfirmed from unit statuses
   useEffect(() => {
     if (units.some(u => u.status !== 'not_started')) {
       setStrategyConfirmed(true)
     }
   }, [units])
 
-  // Sync projectId from parent when it changes (e.g., user created project in ImportClean)
+  // Sync projectId from parent
   useEffect(() => {
     if (propProjectId && propProjectId !== projectId) {
       setProjectId(propProjectId)
     }
   }, [propProjectId])
+
+  // Close context menu on outside click
+  useEffect(() => {
+    if (!contextMenu) return
+    function onMouseDown(e: MouseEvent) {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null)
+      }
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [contextMenu])
 
   function appendLog(title: string, payload: unknown) {
     setLog((l) => [`[${new Date().toLocaleTimeString()}] ${title}\n${JSON.stringify(payload, null, 2)}`, ...l].slice(0, 80))
@@ -181,6 +213,14 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
     if (idx >= 0 && idx < units.length - 1) setSelectedUnitId(units[idx + 1].id)
   }
 
+  function toggleSelectUnit(uid: number) {
+    setSelectedUnitIds(prev => {
+      const next = new Set(prev)
+      next.has(uid) ? next.delete(uid) : next.add(uid)
+      return next
+    })
+  }
+
   useEffect(() => {
     refreshProjects().catch((e) => appendLog('初始化失败', e.message))
   }, [])
@@ -202,12 +242,13 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
     return () => clearTimeout(t)
   }, [lastError])
 
-  async function run(action: string, fn: () => Promise<unknown>) {
+  async function run<T>(action: string, fn: () => Promise<T>): Promise<T | undefined> {
     setBusy(true)
     setLastError(null)
     try {
       const out = await fn()
       appendLog(action, out)
+      return out
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       appendLog(`${action} 失败`, msg)
@@ -216,6 +257,107 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
       setBusy(false)
     }
   }
+
+  // ── Segment management handlers ──────────────────────────────────────
+
+  async function handleSplitUnit(unitId: number) {
+    setContextMenu(null)
+    const out = await run('切分单元', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api<{ created_unit_ids: number[] }>(`/api/projects/${projectId}/units/${unitId}/split`, 'POST', {})
+    })
+    if (out) {
+      await refreshUnits(projectId ?? undefined)
+      if (out.created_unit_ids.length > 0) setSelectedUnitId(out.created_unit_ids[0])
+    }
+  }
+
+  async function handleMergeWithAdjacent(unitId: number, adjacentId: number) {
+    setContextMenu(null)
+    const out = await run('合并单元', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api<{ merged_unit_id: number }>(`/api/projects/${projectId}/units/merge`, 'POST', {
+        unit_ids: [unitId, adjacentId],
+      })
+    })
+    if (out) {
+      await refreshUnits(projectId ?? undefined)
+      setSelectedUnitId(out.merged_unit_id)
+    }
+  }
+
+  async function handleMergeSelected() {
+    const ids = [...selectedUnitIds]
+    if (ids.length < 2) return
+    const out = await run('合并选中单元', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api<{ merged_unit_id: number }>(`/api/projects/${projectId}/units/merge`, 'POST', {
+        unit_ids: ids,
+      })
+    })
+    if (out) {
+      setSelectedUnitIds(new Set())
+      await refreshUnits(projectId ?? undefined)
+      setSelectedUnitId(out.merged_unit_id)
+    }
+  }
+
+  async function handleLlmRecomposeSelected() {
+    if (selectedUnitIds.size < 1) return
+    // Sort selected IDs by their seq order
+    const ids = units
+      .filter(u => selectedUnitIds.has(u.id))
+      .map(u => u.id)
+    if (ids.length === 0) return
+    const anchorId = ids[0]
+    const out = await run('AI 智能分段', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api<{ created_unit_ids: number[] }>(
+        `/api/projects/${projectId}/units/${anchorId}/llm-recompose`,
+        'POST',
+        { unit_ids: ids },
+      )
+    })
+    if (out) {
+      setSelectedUnitIds(new Set())
+      await refreshUnits(projectId ?? undefined)
+      if (out.created_unit_ids.length > 0) setSelectedUnitId(out.created_unit_ids[0])
+    }
+  }
+
+  async function handleDeleteUnit(unitId: number) {
+    setContextMenu(null)
+    const out = await run('删除单元', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api(`/api/projects/${projectId}/units/${unitId}/delete`, 'POST', {})
+    })
+    if (out) {
+      if (selectedUnitId === unitId) setSelectedUnitId(null)
+      await refreshUnits(projectId ?? undefined)
+    }
+  }
+
+  async function handleLlmRecompose(unitId: number) {
+    setContextMenu(null)
+    // collect: prev unit (if exists) + current + next unit (if exists)
+    const idx = units.findIndex(u => u.id === unitId)
+    const ids: number[] = []
+    if (idx > 0) ids.push(units[idx - 1].id)
+    ids.push(unitId)
+    if (idx < units.length - 1) ids.push(units[idx + 1].id)
+    const out = await run('AI 智能重组', async () => {
+      if (!projectId) throw new Error('未选择项目')
+      return api<{ created_unit_ids: number[] }>(`/api/projects/${projectId}/units/${unitId}/llm-recompose`, 'POST', {
+        unit_ids: ids,
+      })
+    })
+    if (out) {
+      await refreshUnits(projectId ?? undefined)
+      if (out.created_unit_ids.length > 0) setSelectedUnitId(out.created_unit_ids[0])
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
 
   return (
     <div className="h-full flex flex-col bg-stone-50">
@@ -269,14 +411,51 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
 
           {/* Units Header */}
           <div className="flex shrink-0 items-center justify-between border-b border-stone-100 px-3 py-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-stone-400">翻译单元</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-stone-400">翻译单元</span>
+              {units.length > 0 && (
+                <span className="text-[10px] text-stone-500">
+                  <span className="font-semibold text-emerald-600">{confirmedCount}</span>
+                  /{units.length}
+                </span>
+              )}
+            </div>
             {units.length > 0 && (
-              <span className="text-[10px] text-stone-500">
-                <span className="font-semibold text-emerald-600">{confirmedCount}</span>
-                /{units.length}
-              </span>
+              <button
+                onClick={() => { setEditMode(v => !v); setSelectedUnitIds(new Set()) }}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                  editMode
+                    ? 'bg-stone-900 text-white'
+                    : 'bg-stone-100 text-stone-500 hover:bg-stone-200'
+                }`}
+              >
+                {editMode ? '退出编辑' : '编辑分段'}
+              </button>
             )}
           </div>
+
+          {/* Multi-select action bar */}
+          {editMode && selectedUnitIds.size >= 1 && (
+            <div className="shrink-0 border-b border-stone-100 px-2 py-2 space-y-1.5">
+              <p className="text-center text-[10px] text-stone-400">已选 {selectedUnitIds.size} 个文本块</p>
+              <button
+                disabled={busy || selectedUnitIds.size < 2}
+                onClick={handleMergeSelected}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-stone-200 bg-white px-2 py-1.5 text-[11px] font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+              >
+                <Merge className="h-3 w-3" />
+                合并为一个文本块
+              </button>
+              <button
+                disabled={busy}
+                onClick={handleLlmRecomposeSelected}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-violet-600 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-violet-700 disabled:opacity-50"
+              >
+                <WandSparkles className="h-3 w-3" />
+                AI 智能分段
+              </button>
+            </div>
+          )}
 
           {/* Units List */}
           <div className="flex-1 p-2">
@@ -288,24 +467,46 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
               </div>
             ) : (
               units.map((u) => (
-                <button key={u.id} onClick={() => setSelectedUnitId(u.id)}
-                  className={`mb-1 w-full rounded-md border px-2.5 py-2 text-left transition-all
-                    ${selectedUnitId === u.id
-                      ? 'border-stone-900 bg-stone-900 shadow-sm'
-                      : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50'}`}>
-                  <div className="mb-0.5 flex items-start justify-between gap-1">
-                    <span className={`truncate text-[11px] font-medium leading-tight ${selectedUnitId === u.id ? 'text-white' : 'text-stone-800'}`}>
-                      {u.title || `单元 ${u.seq}`}
+                <div key={u.id} className="mb-1 flex items-start gap-1">
+                  {/* Edit mode checkbox */}
+                  {editMode && (
+                    <button
+                      onClick={() => toggleSelectUnit(u.id)}
+                      className={`mt-1.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border-2 transition-colors ${
+                        selectedUnitIds.has(u.id)
+                          ? 'border-stone-900 bg-stone-900'
+                          : 'border-stone-300 bg-white hover:border-stone-500'
+                      }`}
+                    >
+                      {selectedUnitIds.has(u.id) && (
+                        <span className="text-[8px] font-bold text-white leading-none">✓</span>
+                      )}
+                    </button>
+                  )}
+
+                  {/* Unit card */}
+                  <button
+                    onClick={() => setSelectedUnitId(u.id)}
+                    onContextMenu={e => { e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, unitId: u.id }) }}
+                    className={`flex-1 rounded-md border px-2.5 py-2 text-left transition-all
+                      ${selectedUnitId === u.id
+                        ? 'border-stone-900 bg-stone-900 shadow-sm'
+                        : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50'}`}
+                  >
+                    <div className="mb-0.5 flex items-start justify-between gap-1">
+                      <span className={`truncate text-[11px] font-medium leading-tight ${selectedUnitId === u.id ? 'text-white' : 'text-stone-800'}`}>
+                        {u.title || `单元 ${u.seq}`}
+                      </span>
+                      <span className={`shrink-0 rounded px-1.5 py-px text-[9px] font-medium leading-tight
+                        ${selectedUnitId === u.id ? 'bg-white/20 text-white' : statusStyle(u.status)}`}>
+                        {STATUS_ZH[u.status] ?? u.status}
+                      </span>
+                    </div>
+                    <span className="text-[9px] text-stone-400">
+                      #{u.seq} · ID {u.id}
                     </span>
-                    <span className={`shrink-0 rounded px-1.5 py-px text-[9px] font-medium leading-tight
-                      ${selectedUnitId === u.id ? 'bg-white/20 text-white' : statusStyle(u.status)}`}>
-                      {STATUS_ZH[u.status] ?? u.status}
-                    </span>
-                  </div>
-                  <span className={`text-[9px] ${selectedUnitId === u.id ? 'text-stone-400' : 'text-stone-400'}`}>
-                    #{u.seq} · ID {u.id}
-                  </span>
-                </button>
+                  </button>
+                </div>
               ))
             )}
           </div>
@@ -331,6 +532,13 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
               {!strategyConfirmed && selectedUnit && (
                 <span className="text-[11px] text-amber-600">⚠ 请先在右侧确认翻译策略</span>
               )}
+              {/* Split current unit */}
+              <Button size="sm" variant="outline" disabled={busy || !selectedUnitId}
+                className="h-7 gap-1 text-xs"
+                title="按段落边界切分当前单元（在原文中添加空行后切分）"
+                onClick={() => selectedUnitId && handleSplitUnit(selectedUnitId)}>
+                <Scissors className="h-3 w-3" />切分
+              </Button>
               <Button size="sm" variant="outline" disabled={busy || !selectedUnitId}
                 className="h-7 text-xs"
                 onClick={() => run('保存草稿', async () => {
@@ -603,6 +811,81 @@ export default function Translate({ projectId: propProjectId, setProjectId: setS
           </div>
         </aside>
       </main>
+
+      {/* Context Menu */}
+      {contextMenu && ctxUnit && (
+        <div
+          ref={contextMenuRef}
+          className="fixed z-50 min-w-[192px] rounded-lg border border-stone-200 bg-white py-1 shadow-xl"
+          style={{ top: contextMenu.y, left: contextMenu.x }}
+        >
+          <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-stone-400">
+            {ctxUnit.title || `单元 ${ctxUnit.seq}`}
+          </div>
+          <div className="my-1 border-t border-stone-100" />
+
+          {/* Split */}
+          <button
+            disabled={busy}
+            onClick={() => handleSplitUnit(contextMenu.unitId)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+          >
+            <Scissors className="h-3.5 w-3.5 text-stone-400" />
+            切分（按段落）
+          </button>
+
+          <div className="my-1 border-t border-stone-100" />
+
+          {/* Merge with prev */}
+          <button
+            disabled={busy || !ctxPrevUnit}
+            onClick={() => ctxPrevUnit && handleMergeWithAdjacent(contextMenu.unitId, ctxPrevUnit.id)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-stone-700 hover:bg-stone-50 disabled:opacity-30"
+          >
+            <Merge className="h-3.5 w-3.5 text-stone-400" />
+            与上一单元合并
+            {ctxPrevUnit && <span className="ml-auto text-[10px] text-stone-400">#{ctxPrevUnit.seq}</span>}
+          </button>
+
+          {/* Merge with next */}
+          <button
+            disabled={busy || !ctxNextUnit}
+            onClick={() => ctxNextUnit && handleMergeWithAdjacent(contextMenu.unitId, ctxNextUnit.id)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-stone-700 hover:bg-stone-50 disabled:opacity-30"
+          >
+            <Merge className="h-3.5 w-3.5 rotate-180 text-stone-400" />
+            与下一单元合并
+            {ctxNextUnit && <span className="ml-auto text-[10px] text-stone-400">#{ctxNextUnit.seq}</span>}
+          </button>
+
+          <div className="my-1 border-t border-stone-100" />
+
+          {/* AI recompose */}
+          <button
+            disabled={busy}
+            onClick={() => handleLlmRecompose(contextMenu.unitId)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+          >
+            <WandSparkles className="h-3.5 w-3.5 text-violet-400" />
+            <span>AI 智能重组</span>
+            <span className="ml-1 text-[10px] text-stone-400">
+              （含{[ctxPrevUnit && '上文', ctxNextUnit && '下文'].filter(Boolean).join('+')}）
+            </span>
+          </button>
+
+          <div className="my-1 border-t border-stone-100" />
+
+          {/* Delete */}
+          <button
+            disabled={busy}
+            onClick={() => handleDeleteUnit(contextMenu.unitId)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-red-600 hover:bg-red-50 disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除该单元
+          </button>
+        </div>
+      )}
 
       {/* Loading Overlay */}
       {busy && (

@@ -13,9 +13,10 @@ const STEPS = ['创建项目', '导入内容', '预览确认', '切分单元']
 interface Props {
   projectId: number | null
   setProjectId: (id: number) => void
+  globalAiReady?: boolean
 }
 
-export default function ImportClean({ projectId: propProjectId, setProjectId: setSharedProjectId }: Props) {
+export default function ImportClean({ projectId: propProjectId, setProjectId: setSharedProjectId, globalAiReady }: Props) {
   const [projectName, setProjectName] = useState('我的翻译项目')
   const [sourceLang, setSourceLang] = useState('en')
   const [targetLang, setTargetLang] = useState('zh')
@@ -334,14 +335,34 @@ export default function ImportClean({ projectId: propProjectId, setProjectId: se
           </div>
 
           {/* Split Info */}
-          <div className="mb-6 rounded-lg border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-600">
-            <p className="mb-1 font-medium text-stone-700">切分策略：规则清洗 + LLM 构建段落</p>
+          <div className="mb-4 rounded-lg border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-600">
+            <p className="mb-1 font-medium text-stone-700">切分策略：规则清洗 + LLM 段落重构</p>
             <ul className="space-y-0.5 text-xs text-stone-500">
               <li>① 规则清洗：去除页码、修复 PDF 换行截断</li>
               <li>② LLM 重构：识别自然段落边界，合并碎行</li>
-              <li>③ 每个段落作为一个翻译单元</li>
+              <li>③ 按目标字数分组（约 500 字 / 单元，上限 1500 字）</li>
             </ul>
-            <p className="mt-2 text-xs text-stone-400">未配置 API Key 时自动降级为规则切分</p>
+          </div>
+
+          {/* AI config status for split */}
+          <div className={`mb-6 flex items-start gap-2.5 rounded-lg border px-4 py-3 text-xs ${
+            globalAiReady
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              : 'border-amber-200 bg-amber-50 text-amber-700'
+          }`}>
+            <span className="mt-px text-base leading-none">{globalAiReady ? '✓' : '⚠'}</span>
+            <div>
+              {globalAiReady ? (
+                <p className="font-medium">AI 已启用，切分时将调用 LLM 重构段落</p>
+              ) : (
+                <>
+                  <p className="font-medium">未启用 AI，将使用规则切分（效果较弱）</p>
+                  <p className="mt-0.5 text-amber-600">
+                    点击右上角「设置」配置 API Key 并启用 AI 后，可获得更准确的段落识别效果
+                  </p>
+                </>
+              )}
+            </div>
           </div>
 
           {/* Confirm & Split / Success */}

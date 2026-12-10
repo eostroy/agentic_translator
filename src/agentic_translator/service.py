@@ -81,7 +81,70 @@ class AgenticTranslatorService:
 
     def list_projects(self) -> List[Dict[str, Any]]:
         with get_conn(self.db_path) as conn:
-            rows = conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                       COUNT(u.id) AS unit_count,
+                       COALESCE(SUM(CASE WHEN u.status='confirmed' THEN 1 ELSE 0 END), 0) AS confirmed_unit_count,
+                       COALESCE(SUM(CASE WHEN u.status='translated' THEN 1 ELSE 0 END), 0) AS translated_unit_count
+                FROM projects p
+                LEFT JOIN units u ON u.project_id = p.id
+                GROUP BY p.id
+                ORDER BY p.id DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_project(self, project_id: int) -> Dict[str, Any]:
+        with get_conn(self.db_path) as conn:
+            p = conn.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not p:
+                raise ValueError("project not found")
+            conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        return {"deleted_project_id": project_id}
+
+    def rename_project(self, project_id: int, name: str) -> Dict[str, Any]:
+        name = name.strip()
+        if not name:
+            raise ValueError("name cannot be empty")
+        with get_conn(self.db_path) as conn:
+            conn.execute("UPDATE projects SET name=? WHERE id=?", (name, project_id))
+        self._log(project_id, "project", project_id, "rename_project", {"name": name})
+        return self.get_project(project_id)
+
+    def list_project_documents(self, project_id: int) -> List[Dict[str, Any]]:
+        with get_conn(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.type, d.path,
+                       COUNT(dcv.id) AS version_count,
+                       MAX(dcv.created_at) AS imported_at,
+                       LENGTH(COALESCE(
+                           (SELECT cleaned_text FROM document_clean_versions
+                            WHERE document_id=d.id ORDER BY version DESC LIMIT 1), ''
+                       )) AS char_count
+                FROM documents d
+                LEFT JOIN document_clean_versions dcv ON dcv.document_id = d.id
+                WHERE d.project_id = ?
+                GROUP BY d.id
+                ORDER BY d.id DESC
+                """,
+                (project_id,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["filename"] = Path(d["path"]).name if d.get("path") else f"document_{d['id']}"
+            out.append(d)
+        return out
+
+    def list_audit_logs(self, project_id: int, limit: int = 40) -> List[Dict[str, Any]]:
+        with get_conn(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, entity_type, entity_id, action, payload_json, created_at "
+                "FROM audit_logs WHERE project_id=? ORDER BY id DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_project(self, project_id: int) -> Dict[str, Any]:
@@ -96,13 +159,75 @@ class AgenticTranslatorService:
         out["confirmed_unit_count"] = int(confirmed_count)
         return out
 
+    # -----------------------------
+    # Global AI config (shared across all projects and all AI scenarios)
+    # -----------------------------
+    def get_global_ai_config(self) -> Dict[str, Any]:
+        with get_conn(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM global_ai_config WHERE id=1").fetchone()
+            if not row:
+                conn.execute("INSERT INTO global_ai_config(id) VALUES(1)")
+                row = conn.execute("SELECT * FROM global_ai_config WHERE id=1").fetchone()
+        cfg = dict(row)
+        cfg["has_api_key"] = bool(cfg.get("api_key", "").strip())
+        return cfg
+
+    def set_global_ai_config(
+        self,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        api_base: Optional[str] = None,
+        api_key: Optional[str] = None,
+        api_format: Optional[str] = None,
+        temperature: Optional[float] = None,
+        enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        current = self.get_global_ai_config()
+        provider = current["provider"] if provider is None else provider
+        model = current["model"] if model is None else model
+        api_base = current["api_base"] if api_base is None else api_base
+        api_key_val = current.get("api_key", "") if api_key is None else api_key
+        api_format_val = current.get("api_format", "openai") if api_format is None else api_format
+        temperature = float(current["temperature"]) if temperature is None else float(temperature)
+        enabled_int = int(current["enabled"]) if enabled is None else (1 if enabled else 0)
+        with get_conn(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO global_ai_config(id, provider, model, api_base, api_key, api_format, temperature, enabled, updated_at)
+                VALUES(1,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                  provider=excluded.provider, model=excluded.model, api_base=excluded.api_base,
+                  api_key=excluded.api_key, api_format=excluded.api_format,
+                  temperature=excluded.temperature,
+                  enabled=excluded.enabled, updated_at=excluded.updated_at
+                """,
+                (provider, model, api_base, api_key_val, api_format_val, temperature, enabled_int),
+            )
+        return self.get_global_ai_config()
+
+    # -----------------------------
+    # Per-project translator config (falls back to global when no project-level key is set)
+    # -----------------------------
     def get_translator_config(self, project_id: int) -> Dict[str, Any]:
         with get_conn(self.db_path) as conn:
             row = conn.execute("SELECT * FROM translator_configs WHERE project_id=?", (project_id,)).fetchone()
             if not row:
                 conn.execute("INSERT INTO translator_configs(project_id) VALUES(?)", (project_id,))
                 row = conn.execute("SELECT * FROM translator_configs WHERE project_id=?", (project_id,)).fetchone()
-        return dict(row)
+        cfg = dict(row)
+        # Fall back to global config when project has no API key configured
+        if not cfg.get("api_key", "").strip():
+            gcfg = self.get_global_ai_config()
+            if gcfg.get("api_key", "").strip():
+                cfg["provider"] = gcfg["provider"]
+                cfg["model"] = gcfg["model"]
+                cfg["api_base"] = gcfg["api_base"]
+                cfg["api_key"] = gcfg["api_key"]
+                cfg["api_format"] = gcfg.get("api_format", "openai")
+                cfg["temperature"] = gcfg["temperature"]
+                cfg["enabled"] = gcfg["enabled"]
+        cfg["has_api_key"] = bool(cfg.get("api_key", "").strip())
+        return cfg
 
     def set_translator_config(
         self,
@@ -261,10 +386,13 @@ class AgenticTranslatorService:
     # -----------------------------
     # Unit lifecycle
     # -----------------------------
-    def split_units(self, project_id: int, document_id: int, mode: str = "llm_paragraph") -> int:
-        """Pipeline: rule-based cleaning → LLM paragraph building → one unit per paragraph."""
+    def split_units(self, project_id: int, document_id: int, mode: str = "rule") -> int:
+        """Pipeline: rule cleaning → line-rejoin → rule paragraph detection → group into units.
+
+        LLM is NOT called here. Use llm_recompose_units() to intelligently re-segment
+        specific units after import.
+        """
         with get_conn(self.db_path) as conn:
-            # Prefer confirmed version; fall back to latest unconfirmed
             v = conn.execute(
                 "SELECT * FROM document_clean_versions WHERE document_id=? AND confirmed=1 ORDER BY version DESC LIMIT 1", (document_id,)
             ).fetchone()
@@ -276,25 +404,30 @@ class AgenticTranslatorService:
                 raise ValueError("no document version found; import content first")
             text = str(v["cleaned_text"])
 
-        # Step 1: rule-based cleaning
+        # Step 1: aggressive rule cleaning (symbols, page numbers, hyphen breaks, excess blanks)
         text = self._clean_text_rules(text)
-        # Step 2: LLM paragraph building (falls back to rule-based if LLM unavailable)
-        paragraphs = self._llm_build_paragraphs(project_id, text)
+        # Step 2: re-join PDF line-wraps so paragraphs are continuous strings
+        text = self._rejoin_wrapped_lines(text)
+        # Step 3: rule-based paragraph detection → target-size grouping
+        paras = self._rule_fallback_paragraphs(text)
+        paragraphs = self._group_paragraphs_into_units(paras, target_chars=500, max_chars=1500)
 
         with get_conn(self.db_path) as conn:
             conn.execute("DELETE FROM units WHERE project_id=? AND status IN ('not_started','translated')", (project_id,))
             seq = self._next_unit_seq(project_id)
             for i, para in enumerate(paragraphs):
-                first_line = para.split('\n')[0][:60].strip()
-                title = first_line or f"段落 {i + 1}"
+                # Normalize: remove stray single \n inside a unit
+                clean_para = self._normalize_unit_text(para)
+                first_para = clean_para.split('\n\n')[0][:60].strip()
+                title = first_para or f"段落 {i + 1}"
                 conn.execute(
                     "INSERT INTO units(project_id, seq, title, source_text, status, context_version) VALUES(?,?,?,?,?,?)",
-                    (project_id, seq, title, para, "not_started", 0),
+                    (project_id, seq, title, clean_para, "not_started", 0),
                 )
                 seq += 1
             conn.execute("UPDATE projects SET status='strategy_pending' WHERE id=?", (project_id,))
         self._update_dependency_graph(project_id)
-        self._log(project_id, "project", project_id, "split_units", {"count": len(paragraphs), "mode": "llm_paragraph"})
+        self._log(project_id, "project", project_id, "split_units", {"count": len(paragraphs), "mode": "rule"})
         return len(paragraphs)
 
     def split_unit(self, project_id: int, unit_id: int, separator_regex: str = r"\n\s*\n") -> Dict[str, Any]:
@@ -345,6 +478,92 @@ class AgenticTranslatorService:
         self._update_dependency_graph(project_id)
         self._log(project_id, "unit", int(first["id"]), "merge_units", {"removed_unit_id": int(second["id"])})
         return {"merged_unit_id": int(first["id"]), "removed_unit_id": int(second["id"])}
+
+    def delete_unit(self, project_id: int, unit_id: int) -> Dict[str, Any]:
+        with get_conn(self.db_path) as conn:
+            u = conn.execute("SELECT id FROM units WHERE id=? AND project_id=?", (unit_id, project_id)).fetchone()
+            if not u:
+                raise ValueError("unit not found")
+            conn.execute("DELETE FROM units WHERE id=?", (unit_id,))
+        self._resequence_units(project_id)
+        self._update_dependency_graph(project_id)
+        self._log(project_id, "unit", unit_id, "delete_unit", {})
+        return {"deleted_unit_id": unit_id}
+
+    def merge_units_list(self, project_id: int, unit_ids: List[int]) -> Dict[str, Any]:
+        """Merge multiple units (any count) by concatenation in seq order."""
+        if len(unit_ids) < 2:
+            raise ValueError("need at least 2 units to merge")
+        with get_conn(self.db_path) as conn:
+            placeholders = ",".join("?" * len(unit_ids))
+            rows = conn.execute(
+                f"SELECT * FROM units WHERE id IN ({placeholders}) AND project_id=? ORDER BY seq",
+                (*unit_ids, project_id),
+            ).fetchall()
+            if len(rows) < 2:
+                raise ValueError("units not found or belong to different projects")
+            merged_source = "\n\n".join(str(r["source_text"]).strip() for r in rows)
+            merged_target_parts = [(r["target_text"] or "").strip() for r in rows]
+            merged_target = "\n\n".join(p for p in merged_target_parts if p) or None
+            first = rows[0]
+            rest_ids = [int(r["id"]) for r in rows[1:]]
+            conn.execute(
+                "UPDATE units SET source_text=?, target_text=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (merged_source, merged_target, "needs_review", int(first["id"])),
+            )
+            for rid in rest_ids:
+                conn.execute("DELETE FROM units WHERE id=?", (rid,))
+        self._resequence_units(project_id)
+        self._update_dependency_graph(project_id)
+        self._log(project_id, "unit", int(first["id"]), "merge_units_list", {"merged_ids": list(unit_ids)})
+        return {"merged_unit_id": int(first["id"]), "removed_unit_ids": rest_ids}
+
+    def llm_recompose_units(self, project_id: int, unit_ids: List[int]) -> Dict[str, Any]:
+        """Use LLM to intelligently re-segment combined text of given units into natural paragraph units."""
+        if not unit_ids:
+            raise ValueError("no unit_ids provided")
+        with get_conn(self.db_path) as conn:
+            placeholders = ",".join("?" * len(unit_ids))
+            rows = conn.execute(
+                f"SELECT * FROM units WHERE id IN ({placeholders}) AND project_id=? ORDER BY seq",
+                (*unit_ids, project_id),
+            ).fetchall()
+            if not rows:
+                raise ValueError("units not found")
+            combined = "\n\n".join(str(r["source_text"]).strip() for r in rows)
+            base_seq = int(rows[0]["seq"])
+            all_ids = [int(r["id"]) for r in rows]
+
+        # Rejoin any stray single newlines, then run LLM paragraph building
+        rejoined = self._rejoin_wrapped_lines(combined)
+        paragraphs = self._llm_build_paragraphs(project_id, rejoined)
+
+        with get_conn(self.db_path) as conn:
+            # Delete all involved units
+            for uid in all_ids:
+                conn.execute("DELETE FROM units WHERE id=?", (uid,))
+            # Bump trailing units' seq by a large offset to free space for insertion
+            # (avoids unique-constraint collisions; _resequence_units will clean up)
+            OFFSET = 1_000_000
+            conn.execute(
+                "UPDATE units SET seq=seq+? WHERE project_id=? AND seq>=?",
+                (OFFSET, project_id, base_seq),
+            )
+            # Insert new paragraphs at base_seq, base_seq+1, ...
+            created_ids = []
+            for i, para in enumerate(paragraphs):
+                clean = self._normalize_unit_text(para)
+                title = clean.split("\n\n")[0][:60].strip() or f"单元 {base_seq + i}"
+                cur = conn.execute(
+                    "INSERT INTO units(project_id, seq, title, source_text, status, context_version) VALUES(?,?,?,?,?,?)",
+                    (project_id, base_seq + i, title, clean, "needs_review", 0),
+                )
+                created_ids.append(int(cur.lastrowid))
+        # Resequence renumbers everything 1,2,3,... by (seq, id) order
+        self._resequence_units(project_id)
+        self._update_dependency_graph(project_id)
+        self._log(project_id, "unit", all_ids[0], "llm_recompose_units", {"created_ids": created_ids})
+        return {"created_unit_ids": created_ids, "unit_count": len(created_ids)}
 
     def list_units(self, project_id: int) -> List[Dict[str, Any]]:
         with get_conn(self.db_path) as conn:
@@ -781,12 +1000,14 @@ class AgenticTranslatorService:
         cfg = self.get_translator_config(project_id)
         if int(cfg.get("enabled", 0)) != 1:
             return self._mock_translate(source_text)
-        provider = str(cfg.get("provider", "mock")).lower()
-        # moonshot uses OpenAI-compatible API
-        if provider in ("openai", "moonshot"):
+        api_format = str(cfg.get("api_format", "openai")).lower()
+        if api_format == "anthropic":
+            translated = self._translate_anthropic(project_id, unit_id, source_text, cfg)
+        else:
+            # OpenAI-compatible: OpenAI, Moonshot, DeepSeek, Gemini, Qwen, Zhipu, etc.
             translated = self._translate_openai(project_id, unit_id, source_text, cfg)
-            if translated:
-                return translated
+        if translated:
+            return translated
         return self._mock_translate(source_text)
 
     def _translation_context(self, project_id: int, unit_id: int) -> Dict[str, Any]:
@@ -879,6 +1100,110 @@ class AgenticTranslatorService:
         except (urllib.error.URLError, KeyError, ValueError) as e:
             raise RuntimeError(f"API 调用异常: {e}") from e
 
+    def _translate_anthropic(self, project_id: int, unit_id: int, source_text: str, cfg: Dict[str, Any]) -> Optional[str]:
+        """Translate using Anthropic's native Messages API (not OpenAI-compatible)."""
+        api_key = str(cfg.get("api_key", "")).strip()
+        if not api_key:
+            return None
+
+        ctx = self._translation_context(project_id, unit_id)
+
+        system_parts = [
+            "你是一位资深文学翻译专家，专注于中英双语翻译，精通原文风格还原与目标语言表达。",
+            "翻译时请遵循以下原则：",
+            "1. 忠实原文：准确传达原文含义，不增删内容；",
+            "2. 保留标记：所有脚注标记（如 [1]、^1、(1)）必须原样保留，数量与原文一致；",
+            "3. 风格一致：保持与前文已确认译文的语言风格、用词习惯一致；",
+            "4. 术语统一：严格遵循术语表中的标准译法；",
+            "5. 仅输出译文，不附加解释或注释。",
+        ]
+        if ctx["prompt"]:
+            system_parts.append(f"\n用户特殊要求：\n{ctx['prompt']}")
+        system_text = "\n".join(system_parts)
+
+        messages: List[Dict[str, str]] = []
+        for e in ctx["few_shot"]:
+            messages.append({"role": "user", "content": f"原文：\n{e['source']}"})
+            messages.append({"role": "assistant", "content": f"译文：\n{e['target']}"})
+
+        glossary_lines = "\n".join(f"- {g['source']} → {g['target']}" for g in ctx["glossary"][:30])
+        context_parts = [f"当前单元序号：{ctx['seq']}"]
+        if ctx["previous_summary"]:
+            context_parts.append(f"前一单元摘要（供参考）：{ctx['previous_summary']}")
+        if glossary_lines:
+            context_parts.append(f"术语表（请严格遵守）：\n{glossary_lines}")
+        context_parts.append(f"\n请将以下原文翻译为中文：\n\n{source_text}")
+        messages.append({"role": "user", "content": "\n".join(context_parts)})
+
+        payload = {
+            "model": str(cfg.get("model", "claude-sonnet-4-6")),
+            "system": system_text,
+            "messages": messages,
+            "max_tokens": 4096,
+            "temperature": float(cfg.get("temperature", 0.3)),
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        api_base = str(cfg.get("api_base", "https://api.anthropic.com")).rstrip("/")
+        req = urllib.request.Request(
+            f"{api_base}/v1/messages",
+            data=data,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = body["content"][0]["text"]
+            return str(content).strip()
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Anthropic API 请求失败 (HTTP {e.code}): {err_body[:300]}") from e
+        except (urllib.error.URLError, KeyError, ValueError) as e:
+            raise RuntimeError(f"Anthropic API 调用异常: {e}") from e
+
+    def _llm_segment_chunk_anthropic(self, cfg: Dict[str, Any], api_key: str, chunk: str) -> List[str]:
+        """Ask Anthropic Claude to reassemble a text chunk into proper paragraphs."""
+        system_text = (
+            "你是专业的文本整理专家。以下文本已经过行合并处理，每行不再有多余的换行截断。\n"
+            "请完成段落结构识别，要求：\n"
+            "1. 在语义段落之间加上空行（即两个换行符 \\n\\n），使段落清晰分隔\n"
+            "2. 若相邻句子语义连贯、属于同一段落，则合并为一段（不加空行）\n"
+            "3. 不添加、删除、修改任何实质性文字内容\n"
+            "4. 输出中不得出现单个换行符，段落内部为连续文字，段落之间只用空行分隔\n"
+            "5. 只输出整理后的纯文本，不加任何说明或注释"
+        )
+        payload = {
+            "model": str(cfg.get("model", "claude-sonnet-4-6")),
+            "system": system_text,
+            "messages": [{"role": "user", "content": chunk}],
+            "max_tokens": 4096,
+            "temperature": 0.1,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        api_base = str(cfg.get("api_base", "https://api.anthropic.com")).rstrip("/")
+        req = urllib.request.Request(
+            f"{api_base}/v1/messages",
+            data=data,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            result = str(body["content"][0]["text"]).strip()
+            paras = [p.strip() for p in re.split(r"\n{2,}", result) if p.strip()]
+            return paras if paras else self._rule_fallback_paragraphs(chunk)
+        except Exception:
+            return self._rule_fallback_paragraphs(chunk)
+
     def _mock_translate(self, text: str) -> str:
         lines = text.splitlines()
         out = []
@@ -934,40 +1259,127 @@ class AgenticTranslatorService:
         return x.strip() + "\n"
 
     def _clean_text_rules(self, text: str) -> str:
-        """Rule-based cleaning: normalize line endings, strip page numbers, fix hyphenated breaks."""
+        """Aggressive rule-based cleaning. Priority: remove irrelevant symbols and newlines.
+
+        Handles common book/PDF artifacts: page numbers, running headers, section
+        separators, stray special characters, and unnecessary line breaks.
+        """
+        # 1. Normalize line endings and form-feeds
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
-        # Remove standalone page-number lines: bare digits, or "- N -" / "— N —"
-        text = re.sub(r"^\s*[-—]?\s*\d+\s*[-—]?\s*$", "", text, flags=re.MULTILINE)
-        # Remove "Page N" / "第N页" lines
-        text = re.sub(r"^\s*(Page\s+\d+|第\s*\d+\s*页)\s*$", "", text, flags=re.MULTILINE | re.IGNORECASE)
-        # Fix PDF hyphenated line-break: "word-\nnext" → "wordnext"
-        text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
-        # Collapse 3+ blank lines to 2
+
+        # 2. Remove standalone page-number lines
+        #    Patterns: bare digits, "- N -", "— N —", "N.", "· N ·"
+        text = re.sub(r"^\s*[·\-—–]*\s*\d+\s*[·\-—–]*\s*$", "", text, flags=re.MULTILINE)
+        # "Page N" / "第N页" / "p. N" / "P N"
+        text = re.sub(
+            r"^\s*(Page|p\.?)\s*\d+\s*$", "", text, flags=re.MULTILINE | re.IGNORECASE
+        )
+        text = re.sub(r"^\s*第\s*\d+\s*页\s*$", "", text, flags=re.MULTILINE)
+
+        # 3. Remove section separators (horizontal rules)
+        #    Lines that are only -, =, *, _, ~, or # repeated 3+ times
+        text = re.sub(r"^\s*[-=*_~#]{3,}\s*$", "", text, flags=re.MULTILINE)
+
+        # 4. Fix PDF hyphenated line-break: "word-\nnext" → "wordnext"
+        text = re.sub(r"([A-Za-z])-\n([A-Za-z])", r"\1\2", text)
+
+        # 5. Strip trailing whitespace from every line
+        text = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
+
+        # 6. Remove lines that contain only punctuation / special symbols
+        #    (stray OCR artifacts: lone ., *, |, ·, etc.)
+        text = re.sub(r"^\s*[^\w\u4e00-\u9fff\u3040-\u30ff（）【】《》""'']+\s*$", "", text, flags=re.MULTILINE)
+
+        # 7. Collapse 3+ consecutive blank lines to a single blank line
         text = re.sub(r"\n{3,}", "\n\n", text)
+
+        return text.strip()
+
+    def _rejoin_wrapped_lines(self, text: str) -> str:
+        """Convert PDF line-wraps into proper prose.
+
+        Single \\n inside a paragraph is a line-wrap artifact → replace with space.
+        Double \\n (paragraph separator) is structural → preserve.
+        Result: paragraphs are continuous strings separated by \\n\\n.
+        """
+        # Protect paragraph separators with a placeholder
+        text = text.replace("\n\n", "\x00")
+        # Join wrapped lines: single \n (possibly with leading whitespace on continuation) → space
+        text = re.sub(r"\n[ \t]*", " ", text)
+        # Restore paragraph separators
+        text = text.replace("\x00", "\n\n")
+        # Normalize spaces (multiple spaces → one)
+        text = re.sub(r" {2,}", " ", text)
+        # Strip trailing spaces before paragraph breaks
+        text = re.sub(r" \n\n", "\n\n", text)
         return text.strip()
 
     def _chunk_text_for_llm(self, text: str, max_chars: int = 3000) -> List[str]:
-        """Split text into LLM-sized chunks at natural (double-newline) boundaries."""
+        """Split text into LLM-sized chunks, cutting only at safe natural boundaries.
+
+        Priority order: paragraph break (\\n\\n) → sentence-end punctuation → hard limit.
+        Never cuts mid-sentence when paragraph breaks or sentence endings are available.
+        """
         if len(text) <= max_chars:
             return [text]
-        # Prefer splitting at paragraph breaks; fall back to line breaks
-        sep = "\n\n" if "\n\n" in text else "\n"
-        parts = text.split(sep)
+
+        # Sentence-ending punctuation (ordered by preference)
+        # \u201d = right double quote ", \u2019 = right single quote '
+        SENT_ENDS = ["。", "！", "？", "…",
+                     ".\u201d", "!\u201d", "?\u201d",
+                     ".\u2019", "!\u2019", "?\u2019",
+                     ". ", "! ", "? ", '."', '!"', '?"']
+
         chunks: List[str] = []
-        current: List[str] = []
-        current_len = 0
-        for part in parts:
-            part_len = len(part) + len(sep)
-            if current and current_len + part_len > max_chars:
-                chunks.append(sep.join(current))
-                current = [part]
-                current_len = part_len
-            else:
-                current.append(part)
-                current_len += part_len
-        if current:
-            chunks.append(sep.join(current))
-        return chunks
+        remaining = text
+        min_split = max_chars // 4  # don't split in the first 25% of the window
+
+        while len(remaining) > max_chars:
+            window = remaining[:max_chars]
+            split_at: Optional[int] = None
+
+            # Priority 1: last paragraph break
+            pos = window.rfind("\n\n")
+            if pos >= min_split:
+                split_at = pos
+
+            # Priority 2: last sentence-ending punctuation
+            if split_at is None:
+                for punct in SENT_ENDS:
+                    pos = window.rfind(punct)
+                    if pos >= min_split:
+                        split_at = pos + len(punct)
+                        break
+
+            # Priority 3: last single newline
+            if split_at is None:
+                pos = window.rfind("\n")
+                if pos >= min_split:
+                    split_at = pos
+
+            # Last resort: hard cut at max_chars
+            if split_at is None:
+                split_at = max_chars
+
+            chunks.append(remaining[:split_at].strip())
+            remaining = remaining[split_at:].strip()
+
+        if remaining:
+            chunks.append(remaining.strip())
+
+        return [c for c in chunks if c]
+
+    def _normalize_unit_text(self, text: str) -> str:
+        """Clean a finished translation unit: remove stray single \\n within paragraphs."""
+        # Protect paragraph separators
+        text = text.replace("\n\n", "\x00")
+        # Convert any remaining single newlines to space
+        text = re.sub(r"\n+", " ", text)
+        # Restore paragraph separators
+        text = text.replace("\x00", "\n\n")
+        # Normalize spaces
+        text = re.sub(r" {2,}", " ", text)
+        return text.strip()
 
     def _llm_build_paragraphs(self, project_id: int, text: str) -> List[str]:
         """Use LLM to reformat text into clean paragraphs; falls back to rule-based if unavailable."""
@@ -977,26 +1389,31 @@ class AgenticTranslatorService:
             api_key = str(cfg.get("api_key", "")).strip()
         use_llm = bool(api_key) and int(cfg.get("enabled", 0)) == 1
 
+        api_format = str(cfg.get("api_format", "openai")).lower()
         chunks = self._chunk_text_for_llm(text, max_chars=3000)
         all_paragraphs: List[str] = []
         for chunk in chunks:
             if use_llm:
-                paras = self._llm_segment_chunk(cfg, api_key, chunk)
+                if api_format == "anthropic":
+                    paras = self._llm_segment_chunk_anthropic(cfg, api_key, chunk)
+                else:
+                    paras = self._llm_segment_chunk(cfg, api_key, chunk)
             else:
                 paras = self._rule_fallback_paragraphs(chunk)
             all_paragraphs.extend(paras)
 
-        # Merge consecutive very-short paragraphs (headings, fragments)
-        return self._merge_short_paragraphs(all_paragraphs, min_chars=80)
+        # Group paragraphs into translation units of target size
+        return self._group_paragraphs_into_units(all_paragraphs, target_chars=500, max_chars=1500)
 
     def _llm_segment_chunk(self, cfg: Dict[str, Any], api_key: str, chunk: str) -> List[str]:
         """Ask LLM to reassemble a text chunk into proper paragraphs (double-newline separated)."""
         system_text = (
-            "你是专业的文本整理专家。请将以下原始文本整理为规范的段落格式，要求：\n"
-            "1. 将属于同一语义段落的碎行合并（修复 PDF 提取导致的换行截断）\n"
-            "2. 不同语义段落之间保留空行（用两个换行符分隔）\n"
-            "3. 不添加、删除、修改任何实质性文字内容，保持原文语言不变\n"
-            "4. 删除孤立的页码行、页眉、页脚\n"
+            "你是专业的文本整理专家。以下文本已经过行合并处理，每行不再有多余的换行截断。\n"
+            "请完成段落结构识别，要求：\n"
+            "1. 在语义段落之间加上空行（即两个换行符 \\n\\n），使段落清晰分隔\n"
+            "2. 若相邻句子语义连贯、属于同一段落，则合并为一段（不加空行）\n"
+            "3. 不添加、删除、修改任何实质性文字内容\n"
+            "4. 输出中不得出现单个换行符，段落内部为连续文字，段落之间只用空行分隔\n"
             "5. 只输出整理后的纯文本，不加任何说明或注释"
         )
         payload = {
@@ -1036,17 +1453,53 @@ class AgenticTranslatorService:
             paras = [p.strip() for p in text.split("\n") if p.strip()]
         return paras
 
-    def _merge_short_paragraphs(self, paras: List[str], min_chars: int = 80) -> List[str]:
-        """Merge consecutive very-short paragraphs to avoid fragment units."""
+    def _group_paragraphs_into_units(
+        self, paras: List[str], target_chars: int = 500, max_chars: int = 1500
+    ) -> List[str]:
+        """
+        Group natural paragraphs into translation units.
+
+        Strategy:
+        - Keep accumulating paragraphs until the group reaches `target_chars`.
+        - Never let a group exceed `max_chars` (hard ceiling).
+        - A single paragraph that already exceeds `max_chars` becomes its own unit.
+        - Paragraphs within a unit are joined with \\n\\n to preserve structure.
+        """
         if not paras:
             return []
-        result = [paras[0]]
-        for p in paras[1:]:
-            if len(result[-1]) < min_chars:
-                result[-1] = result[-1] + "\n\n" + p
-            else:
-                result.append(p)
-        return result
+        units: List[str] = []
+        group: List[str] = []
+        group_len = 0
+
+        for para in paras:
+            para_len = len(para)
+
+            # Oversized single paragraph → flush current group, then emit alone
+            if para_len >= max_chars:
+                if group:
+                    units.append("\n\n".join(group))
+                    group, group_len = [], 0
+                units.append(para)
+                continue
+
+            # Adding this paragraph would exceed the hard ceiling → flush first
+            if group and group_len + para_len + 2 > max_chars:
+                units.append("\n\n".join(group))
+                group, group_len = [para], para_len
+                continue
+
+            group.append(para)
+            group_len += para_len + 2  # +2 for the joining "\n\n"
+
+            # Reached target size → flush
+            if group_len >= target_chars:
+                units.append("\n\n".join(group))
+                group, group_len = [], 0
+
+        if group:
+            units.append("\n\n".join(group))
+
+        return units
 
     def _guess_term_replacements(self, old_text: str, new_text: str) -> List[Tuple[str, str]]:
         old_tokens = WORD_PATTERN.findall(old_text)[:50]
